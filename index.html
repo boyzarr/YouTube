@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://ntfy.sh">
+<meta name="referrer" content="no-referrer">
+<title>Messagerie chiffrée</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --mut:#6b7280; --acc:#2563eb; --me:#dbeafe; --bd:#e5e7eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --fg:#e6e8eb; --mut:#9aa1ab; --acc:#60a5fa; --me:#1e3a5f; --bd:#2a2f38; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px system-ui,sans-serif; background:var(--bg); color:var(--fg); height:100dvh; display:flex; justify-content:center; }
+  main { width:100%; max-width:640px; display:flex; flex-direction:column; padding:12px; gap:10px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:16px; }
+  h1 { font-size:1.15rem; margin:0 0 4px; }
+  p.mut { color:var(--mut); font-size:.85rem; margin:0 0 12px; }
+  input, button { font:inherit; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--bg); color:var(--fg); }
+  input { width:100%; margin-bottom:8px; }
+  button { background:var(--acc); color:#fff; border:0; cursor:pointer; }
+  #chat { display:none; flex:1; min-height:0; flex-direction:column; gap:10px; }
+  #log { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
+  .msg { max-width:80%; padding:8px 12px; border-radius:12px; background:var(--card); border:1px solid var(--bd); word-wrap:break-word; }
+  .msg.me { align-self:flex-end; background:var(--me); }
+  .msg .u { font-size:.75rem; color:var(--mut); display:block; }
+  .msg.sys { align-self:center; color:var(--mut); font-size:.8rem; background:none; border:0; }
+  form { display:flex; gap:8px; } form input { margin:0; flex:1; }
+  #status { font-size:.8rem; color:var(--mut); }
+</style>
+</head>
+<body>
+<main>
+  <section class="card" id="join">
+    <h1>🔒 Messagerie chiffrée</h1>
+    <p class="mut">Chiffrement de bout en bout (AES-256-GCM). Le mot de passe ne quitte jamais votre appareil : le relais ne voit que du texte chiffré. Les messages disparaissent au bout de 24 h. Partagez le mot de passe de salon par un autre canal.</p>
+    <input id="name" placeholder="Votre pseudo" maxlength="24" autocomplete="off">
+    <input id="pass" type="password" placeholder="Mot de passe du salon (long et unique)" autocomplete="off">
+    <button id="go">Rejoindre</button>
+  </section>
+
+  <section id="chat">
+    <div id="status"></div>
+    <div id="log" class="card"></div>
+    <form id="form"><input id="text" placeholder="Message chiffré…" autocomplete="off" maxlength="800"><button>Envoyer</button></form>
+  </section>
+</main>
+
+<script>
+// Relais public : il ne transporte que du texte chiffré.
+// Si vous changez d'adresse, pensez à modifier aussi connect-src dans la balise CSP en haut du fichier.
+const RELAY = 'https://ntfy.sh';
+const TTL_MS = 24 * 3600 * 1000; // durée de vie d'un message
+
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+let key, roomId, name, es;
+const seen = new Set();
+let chain = Promise.resolve();
+const $ = (id) => document.getElementById(id);
+
+// Dérive 512 bits du mot de passe : 256 bits = clé AES, 256 bits = nom du salon sur le relais.
+// Le relais ne connaît que le nom du salon, qui ne permet pas de retrouver la clé.
+async function derive(pass) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: enc.encode('messagerie-chiffree-v1'), iterations: 600000, hash: 'SHA-256' }, base, 512);
+  const aesKey = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { aesKey, roomId: hex(bits.slice(32)) };
+}
+
+function add(cls, user, text, exp) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  if (exp) d.dataset.exp = exp;
+  if (user) { const u = document.createElement('span'); u.className = 'u'; u.textContent = user; d.append(u); }
+  d.append(document.createTextNode(text));
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+async function encrypt(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
+  return b64(iv) + '.' + b64(ct);
+}
+
+async function decrypt(payload) {
+  const [iv, ct] = payload.split('.');
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, key, unb64(ct));
+  return JSON.parse(dec.decode(pt));
+}
+
+async function handle(env) {
+  try {
+    const m = await decrypt(env.message);
+    // La date est dans la partie chiffrée : le relais ne peut pas la falsifier.
+    const exp = Math.min(Number(m.ts) || 0, Date.now()) + TTL_MS;
+    if (exp <= Date.now()) return;
+    add(m.u === name ? 'me' : '', String(m.u), String(m.t), exp);
+  } catch { /* message altéré ou d'un autre salon : ignoré */ }
+}
+
+$('go').onclick = async () => {
+  name = $('name').value.trim() || 'Anonyme';
+  const pass = $('pass').value;
+  if (pass.length < 8) { alert('Mot de passe trop court (8 caractères minimum).'); return; }
+  if (!window.crypto || !crypto.subtle) { alert("Le chiffrement n'est pas disponible : ouvrez cette page en HTTPS."); return; }
+  $('go').disabled = true; $('go').textContent = 'Dérivation de la clé…';
+  ({ aesKey: key, roomId } = await derive(pass));
+  $('pass').value = '';
+  $('join').style.display = 'none';
+  $('chat').style.display = 'flex';
+  $('status').textContent = '🔒 Chiffré de bout en bout · connexion…';
+
+  es = new EventSource(`${RELAY}/${roomId}/sse?since=24h`);
+  es.onopen = () => $('status').textContent = '🔒 Chiffré de bout en bout · connecté';
+  es.onerror = () => $('status').textContent = 'Reconnexion…';
+  es.onmessage = (e) => {
+    let env;
+    try { env = JSON.parse(e.data); } catch { return; }
+    if (env.event !== 'message' || !env.message || seen.has(env.id)) return;
+    seen.add(env.id);
+    chain = chain.then(() => handle(env)); // garde l'ordre d'arrivée
+  };
+};
+
+// Retire de l'écran les messages dont la durée de vie (24 h) est écoulée.
+setInterval(() => {
+  const now = Date.now();
+  document.querySelectorAll('#log .msg[data-exp]').forEach((el) => {
+    if (Number(el.dataset.exp) <= now) el.remove();
+  });
+}, 30000);
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const t = $('text').value.trim();
+  if (!t) return;
+  $('text').value = '';
+  try {
+    const body = await encrypt({ u: name, t, ts: Date.now() });
+    const r = await fetch(`${RELAY}/${roomId}`, { method: 'POST', body });
+    if (!r.ok) throw new Error(r.status);
+  } catch { add('sys', '', "Échec de l'envoi"); }
+};
+</script>
+</body>
+</html>
